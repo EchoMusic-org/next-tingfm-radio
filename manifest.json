@@ -33,5 +33,9 @@
       "net.request",
       "storage"
     ]
+  },
+  "distribution": {
+    "artifact": "https://github.com/EchoMusic-org/next-tingfm-radio/releases/download/v1.0.0/tingfm-radio-1.0.0.echomod",
+    "sha256": "b46424581f1a65ce46c009e8923efe412eadd964c2f4392ef8f5d5226ec985ad"
   }
 }
