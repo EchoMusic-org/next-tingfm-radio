@@ -65,15 +65,15 @@ Item {
     // 点卡切换：正在播放则停止，否则播放（沿旧版行为）
     function playToggle(stationId) {
         if (playingId === stationId && playing)
-            fire("station:stop");
+            fire("station.stop");
         else
-            fire("station:play", {
+            fire("station.play", {
                 "id": stationId
             });
     }
     // 搜索结果点击：先收藏再播放（沿旧版 addAndPlay 行为）
     function addAndPlay(stationId) {
-        fire("station:save", {
+        fire("station.save", {
             "id": stationId
         });
         playToggle(stationId);
@@ -246,6 +246,15 @@ Item {
         color: mouse.containsMouse && !mouse.pressed ? Theme.rowHover : Theme.elevated
         border.color: active ? Theme.accent : Theme.subtleBorder
         border.width: 1
+        // 卡片级点击层必须先于内容声明：后声明的按钮 MouseArea 才能盖在
+        // 它之上接收红心/播放点击，其余区域点击交给卡片播放切换
+        MouseArea {
+            id: mouse
+            anchors.fill: parent
+            hoverEnabled: true
+            cursorShape: Qt.PointingHandCursor
+            onClicked: card.actionClicked()
+        }
         RowLayout {
             anchors.fill: parent
             anchors.leftMargin: 16
@@ -300,13 +309,6 @@ Item {
                 onClicked: card.removeClicked()
             }
         }
-        MouseArea {
-            id: mouse
-            anchors.fill: parent
-            hoverEnabled: true
-            cursorShape: Qt.PointingHandCursor
-            onClicked: card.actionClicked()
-        }
     }
 
     // ---------- 页面主体 ----------
@@ -343,7 +345,7 @@ Item {
                 IconButton {
                     glyph: "refresh"
                     tint: Theme.secondaryText
-                    onClicked: root.fire("catalog:refresh")
+                    onClicked: root.fire("catalog.refresh")
                 }
             }
 
@@ -367,7 +369,7 @@ Item {
                     TextButton {
                         Layout.alignment: Qt.AlignHCenter
                         text: qsTr("重试")
-                        onClicked: root.fire("catalog:refresh")
+                        onClicked: root.fire("catalog.refresh")
                     }
                 }
             }
@@ -421,7 +423,7 @@ Item {
                                 station: modelData
                                 active: root.playingId === String(modelData.id)
                                 onActionClicked: root.addAndPlay(String(modelData.id))
-                                onHeartClicked: root.fire("station:toggleFavorite", {
+                                onHeartClicked: root.fire("station.toggleFavorite", {
                                     "id": String(modelData.id)
                                 })
                             }
@@ -465,7 +467,7 @@ Item {
                                 showRemove: true
                                 active: root.playingId === String(modelData.id)
                                 onActionClicked: root.playToggle(String(modelData.id))
-                                onRemoveClicked: root.fire("station:removeSaved", {
+                                onRemoveClicked: root.fire("station.removeSaved", {
                                     "id": String(modelData.id)
                                 })
                             }
@@ -583,7 +585,7 @@ Item {
                                 subtitle: root.currentRegion ? `${root.currentRegion.name} · 听FM网络电台` : "听FM网络电台"
                                 active: root.playingId === String(modelData.id)
                                 onActionClicked: root.playToggle(String(modelData.id))
-                                onHeartClicked: root.fire("station:toggleFavorite", {
+                                onHeartClicked: root.fire("station.toggleFavorite", {
                                     "id": String(modelData.id)
                                 })
                             }

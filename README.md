@@ -32,6 +32,12 @@ echomusicnext.exe --plugin-dir B:\git-workspace\EchoMusicNext\plugins\tingfm-rad
 
 也可在插件管理页通过「安装插件」安装打包产物。
 
+开发注意事项（均踩过的坑）：
+
+- **入口为 ES2016**：宿主以 ES2016 解析 `.mjs`，`async/await`、可选 catch 绑定等语法会在激活时报语法错误；异步一律用 Promise 链 + SDK 的 `awaitOperation`。
+- **内部命令 id 不允许冒号**：须匹配 `^[a-zA-Z0-9_.-]{1,128}$`，用 `station.play` 这类点号命名，`station:play` 会让 `registerCommand` 静默返回 null。
+- **嵌套 MouseArea 的 z 序**：后声明者在上。卡片级点击层必须先于内容声明，否则红心/播放按钮收不到点击。
+
 ## 打包
 
 零依赖 Node 脚本生成 `.echomod`（store-only ZIP，产物字节可复现）：
@@ -47,4 +53,3 @@ node scripts/package.mjs
 - 电台目录：`https://oss.xt-url.com/EchoMusic/tingfm-radio/data.json`（`{version, update, fmdata}`，目录仅含 `{id, img}`，不含流地址）。
 - 流地址：`https://tingfm.net/wp-json/query/wndt_streams?post_id=<id>&in_web=true`（带 `Referer: https://tingfm.net/` 与桌面 Chrome UA）。会话级内存缓存 `{url, exp}`，空结果不缓存。
 - 电台曲目通过宿主音源解析接口返回地址；`sourceId` 由宿主限定为 `tingfm-radio/station/<postId>`。
-

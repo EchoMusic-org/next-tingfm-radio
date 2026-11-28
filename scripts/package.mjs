@@ -11,7 +11,7 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..')
 const distDir = join(root, 'dist')
 
 // 打包清单：固定文件 + 目录递归；开发脚本与产物不进包
-const INCLUDE_FILES = ['manifest.json', 'entry.mjs', 'LICENSE', 'README.md']
+const INCLUDE_FILES = ['manifest.json', 'entry.mjs', 'README.md']
 const INCLUDE_DIRS = ['pages']
 
 function collectFiles() {
