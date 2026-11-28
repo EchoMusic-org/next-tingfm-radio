@@ -1,0 +1,458 @@
+// ============================================================
+// 听FM网络电台 —— EchoMusicNext 插件入口
+//
+// 数据层：云端 data.json 为权威目录（{version, update, fmdata}），本地
+//         通过 ctx.io 私有存储缓存原文；每个 UTC 自然日首次激活时检查
+//         一次远端版本，仅当远端三段数字版本更高时回写缓存（沿用旧版
+//         插件的兜底 + 每日检查机制）。
+// 播放层：点台时按电台 id 向 tingfm.net 实时取流地址（优先 m3u8）并
+//         预热会话级缓存，再以单曲队列入队开播；音源 resolver 兜底按
+//         id 取流。直播地址交给宿主引擎直接播放（0.1.10 起支持 HLS
+//         音频直播流），旧宿主的浏览器双路播放与静音占位方案废弃。
+// 界面层：页面 QML 只读绑定 ctx.ui.state（fmCatalog / fmSaved）；
+//         播放、收藏等动作通过内部命令回到本文件执行。
+// ============================================================
+import { awaitOperation } from 'echo:plugin-sdk'
+
+const DATA_URL = 'https://oss.xt-url.com/EchoMusic/tingfm-radio/data.json'
+const STREAM_API = 'https://tingfm.net/wp-json/query/wndt_streams'
+// 宿主把曲目 sourceId 自动限定为 "<插件ID>/..."；resolver 与页面都按
+// 限定后的身份匹配，本地仅负责 'station/<postId>' 段。
+const SOURCE_PREFIX = 'tingfm-radio/station/'
+const QUEUE_KEY = 'tingfm-radio'
+const QUEUE_TITLE = '网络FM电台'
+// 取流接口沿旧版约定要求 Referer 与桌面 Chrome UA
+const STREAM_HEADERS = {
+  Referer: 'https://tingfm.net/',
+  'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36',
+}
+
+let ctx = null
+// data.json 原文结构：fmdata 为 { 大区: { 地域: { 台名: { id, img } } } }
+let fmData = null
+let regionGroups = []
+let stationById = new Map()
+let savedStations = []
+let catalogError = ''
+// 会话级流地址缓存：postId -> { url, exp }；exp 为 Unix 秒，空结果不缓存
+const streamCache = new Map()
+// 注册租约：停用/卸载时宿主统一撤销，这里兜底显式释放
+const leases = []
+
+// ---------------- 激活 ----------------
+export function activate(context) {
+  ctx = context
+  registerServices()
+  registerUi()
+  ctx.onDispose(() => cleanup())
+  // 缓存先行、快速激活：远端更新检查放后台，不阻塞宿主启动
+  bootstrap().catch((err) => console.warn('[TingFM] 初始化失败:', message(err)))
+}
+
+function registerServices() {
+  // 音源解析：宿主对插件曲目调用 resolver，返回的 http(s) 地址（含
+  // .m3u8 直播清单）由宿主直接播放；返回 null 表示本次解析不出地址，
+  // 交回宿主失败链路（真实故障提示）。
+  try {
+    leases.push(ctx.player.audioSource.registerResolver('tingfm-station', {
+      match: (context) => {
+        const sourceId = context && context.track ? String(context.track.sourceId || '') : ''
+        return sourceId.indexOf(SOURCE_PREFIX) === 0
+      },
+      resolve: async (context) => {
+        const postId = String(context.track.sourceId).substring(SOURCE_PREFIX.length)
+        // resolver 回调限时 2500ms：优先命中点台时的预取缓存，未命中用短超时兜底
+        const url = await fetchFmUrl(postId, 2000)
+        return url ? { url: url } : null
+      },
+    }))
+  } catch (err) {
+    console.warn('[TingFM] 注册音源解析失败:', message(err))
+  }
+
+  // 内部命令：页面 QML 通过 plugin.executeCommand 调用
+  ctx.registerCommand('catalog:refresh', async () => {
+    await refreshCatalog()
+    return { ok: true }
+  })
+  ctx.registerCommand('station:play', (args) => playStation(args ? args.id : ''))
+  ctx.registerCommand('station:stop', async () => {
+    await awaitOperation(ctx.player.stop())
+    return { ok: true }
+  })
+  ctx.registerCommand('station:save', async (args) => saveStation(args ? args.id : ''))
+  ctx.registerCommand('station:toggleFavorite', async (args) => toggleFavoriteStation(args ? args.id : ''))
+  ctx.registerCommand('station:removeSaved', async (args) => removeSavedStation(args ? args.id : ''))
+}
+
+function registerUi() {
+  leases.push(ctx.ui.registerPage('network-fm', 'pages/NetworkFmPage.qml'))
+  leases.push(ctx.ui.registerSidebarItem('network-fm', {
+    title: '网络FM',
+    icon: 'radio',
+    pageId: 'network-fm',
+    order: 30,
+  }))
+}
+
+// ---------------- 目录数据层 ----------------
+async function bootstrap() {
+  await loadSavedStations()
+  await loadCachedCatalog()
+  buildStationsIndex()
+  publishState()
+  try {
+    await checkCatalogUpdate()
+  } catch (err) {
+    console.warn('[TingFM] 目录加载失败:', message(err))
+    if (!fmData) catalogError = `加载电台数据失败: ${message(err)}`
+  }
+  buildStationsIndex()
+  publishState()
+}
+
+async function loadCachedCatalog() {
+  try {
+    const value = await awaitOperation(ctx.io.readValue('catalog'))
+    if (value && typeof value.text === 'string') fmData = JSON.parse(value.text)
+  } catch (err) {
+    console.warn('[TingFM] 本地目录缓存读取失败:', message(err))
+    fmData = null
+  }
+  // 结构不完整视同缺失，走远端兜底
+  if (fmData && (!fmData.fmdata || typeof fmData.fmdata !== 'object')) fmData = null
+}
+
+async function checkCatalogUpdate() {
+  let loadedFromRemote = false
+  if (!fmData) {
+    const remote = await fetchRemoteFmData()
+    fmData = remote.cfg
+    loadedFromRemote = true
+    await writeCatalogCache(remote.text, remote.cfg.version)
+  }
+  const last = await readIo('lastUpdateDate', '')
+  if (last !== todayStr()) {
+    if (!loadedFromRemote) {
+      try {
+        const remote = await fetchRemoteFmData()
+        if (remote.cfg.version && compareVersion(remote.cfg.version, fmData.version) > 0) {
+          fmData = remote.cfg
+          await writeCatalogCache(remote.text, remote.cfg.version)
+        }
+      } catch {
+        // 静默失败，继续使用本地数据
+      }
+    }
+    await writeIo('lastUpdateDate', todayStr())
+  }
+}
+
+// 手动刷新：绕过每日门限，仍只在远端版本更高时替换
+async function refreshCatalog() {
+  try {
+    const remote = await fetchRemoteFmData()
+    if (fmData && remote.cfg.version && compareVersion(remote.cfg.version, fmData.version) <= 0) {
+      notify('info', '电台目录已是最新')
+      return
+    }
+    fmData = remote.cfg
+    await writeCatalogCache(remote.text, remote.cfg.version)
+    buildStationsIndex()
+    publishState()
+    notify('success', `电台目录已更新${remote.cfg.update ? `（${remote.cfg.update}）` : ''}`)
+  } catch (err) {
+    notify('danger', `刷新目录失败: ${message(err)}`)
+  }
+}
+
+async function fetchRemoteFmData() {
+  const res = await awaitOperation(ctx.net.request({
+    url: DATA_URL,
+    responseType: 'text',
+    timeoutMs: 15000,
+  }))
+  if (res.status !== 200) throw new Error(`HTTP ${res.status}`)
+  const cfg = JSON.parse(res.data)
+  if (!cfg || !cfg.fmdata || typeof cfg.fmdata !== 'object') throw new Error('云端 fmdata 字段无效')
+  return { text: res.data, cfg: cfg }
+}
+
+async function writeCatalogCache(text, version) {
+  // ctx.io 单值上限 1MiB；data.json 约 300KB，正常可直接缓存。
+  // 超限时跳过缓存（下次仍走远端），不影响本次浏览。
+  if (text.length > 900 * 1024) return
+  await awaitOperation(ctx.io.writeValue('catalog', { text: text, version: String(version || '') }))
+}
+
+// 依据 data.json 构建内存索引：大区 -> 地域 -> 电台；重复 id 取首次出现
+function buildStationsIndex() {
+  regionGroups = []
+  stationById = new Map()
+  catalogError = ''
+  const fmRoot = fmData && fmData.fmdata
+  if (!fmRoot || typeof fmRoot !== 'object') return
+  for (const groupName of Object.keys(fmRoot)) {
+    const regionsMap = fmRoot[groupName]
+    if (!regionsMap || typeof regionsMap !== 'object') continue
+    const regions = []
+    for (const regionName of Object.keys(regionsMap)) {
+      const stationsMap = regionsMap[regionName]
+      if (!stationsMap || typeof stationsMap !== 'object') continue
+      const stations = []
+      for (const title of Object.keys(stationsMap)) {
+        const raw = stationsMap[title] || {}
+        // id 缺失时以台名兜底；身份统一转字符串
+        const id = String(raw.id != null ? raw.id : title)
+        const station = { id: id, title: title, coverUrl: String(raw.img || '') }
+        stations.push(station)
+        if (!stationById.has(id)) stationById.set(id, station)
+      }
+      regions.push({ name: regionName, stations: stations })
+    }
+    regionGroups.push({ name: groupName, regions: regions })
+  }
+}
+
+// ---------------- 收藏 ----------------
+async function loadSavedStations() {
+  try {
+    const rows = await awaitOperation(ctx.io.readValue('stations'))
+    // 收藏项格式沿用旧版：[{id, addedAt}]，不保存流地址；元数据由目录实时解析
+    savedStations = Array.isArray(rows)
+      ? rows.filter((row) => row && row.id != null).map((row) => ({
+          id: String(row.id),
+          addedAt: typeof row.addedAt === 'number' ? row.addedAt : Date.now(),
+        }))
+      : []
+  } catch (err) {
+    console.warn('[TingFM] 收藏读取失败:', message(err))
+    savedStations = []
+  }
+}
+
+async function persistSavedStations() {
+  await awaitOperation(ctx.io.writeValue('stations', savedStations))
+  publishState()
+}
+
+async function saveStation(postId) {
+  const id = String(postId || '')
+  const station = stationById.get(id)
+  if (!station) {
+    notify('danger', '未找到该电台')
+    return { saved: false }
+  }
+  if (savedStations.some((s) => s.id === id)) {
+    notify('info', '该电台已添加')
+    return { saved: true }
+  }
+  savedStations.push({ id: id, addedAt: Date.now() })
+  try {
+    await persistSavedStations()
+  } catch (err) {
+    savedStations = savedStations.filter((s) => s.id !== id)
+    notify('danger', `收藏保存失败: ${message(err)}`)
+    return { saved: false }
+  }
+  notify('success', `已添加「${station.title}」`)
+  return { saved: true }
+}
+
+async function toggleFavoriteStation(postId) {
+  const id = String(postId || '')
+  const station = stationById.get(id)
+  if (!station) {
+    notify('danger', '未找到该电台')
+    return { saved: false }
+  }
+  const index = savedStations.findIndex((s) => s.id === id)
+  const removing = index >= 0
+  if (removing) savedStations.splice(index, 1)
+  else savedStations.push({ id: id, addedAt: Date.now() })
+  try {
+    await persistSavedStations()
+  } catch (err) {
+    if (removing) savedStations.splice(index, 0, { id: id, addedAt: Date.now() })
+    else savedStations = savedStations.filter((s) => s.id !== id)
+    notify('danger', `收藏保存失败: ${message(err)}`)
+    return { saved: !removing }
+  }
+  notify(removing ? 'info' : 'success', `${removing ? '已取消收藏' : '已收藏'}「${station.title}」`)
+  return { saved: !removing }
+}
+
+async function removeSavedStation(postId) {
+  const id = String(postId || '')
+  const before = savedStations.length
+  savedStations = savedStations.filter((s) => s.id !== id)
+  if (savedStations.length === before) return { ok: true }
+  try {
+    // 沿旧版行为：从列表删除正在播放的台会停播
+    if (isPlayingStation(id)) await awaitOperation(ctx.player.stop())
+    await persistSavedStations()
+  } catch (err) {
+    notify('danger', `移除收藏失败: ${message(err)}`)
+  }
+  return { ok: true }
+}
+
+// ---------------- 播放 ----------------
+function stationTrack(station) {
+  return {
+    id: `tingfm-${station.id}`,
+    title: station.title || `电台 ${station.id}`,
+    artist: '听FM网络电台',
+    album: station.title || '',
+    cover: station.coverUrl || '',
+    sourceId: `station/${station.id}`,
+    durationMs: 0,
+    data: { kind: 'tingfm-radio' },
+  }
+}
+
+function isPlayingStation(postId) {
+  const snap = ctx.player.snapshot
+  const sourceId = snap && snap.track ? String(snap.track.sourceId || '') : ''
+  return sourceId === SOURCE_PREFIX + postId
+}
+
+async function playStation(postId) {
+  if (!ctx || !ctx.active) return { ok: false }
+  const id = String(postId || '')
+  if (!id) return { ok: false }
+  const station = stationById.get(id)
+  if (!station) {
+    notify('warning', '未找到该电台')
+    return { ok: false }
+  }
+  let url = ''
+  try {
+    url = await fetchFmUrl(id, 8000)
+  } catch (err) {
+    notify('danger', '获取直播源失败，请重试')
+    return { ok: false }
+  }
+  if (!url) {
+    notify('warning', '该电台暂无可用直播源')
+    return { ok: false }
+  }
+  try {
+    // 单台队列：点台即整队替换并立即播放；宿主经 resolver 取地址后开播
+    await awaitOperation(ctx.playlist.replace(QUEUE_KEY, QUEUE_TITLE, [stationTrack(station)], 0))
+  } catch (err) {
+    notify('danger', `播放失败: ${message(err)}`)
+    return { ok: false }
+  }
+  return { ok: true }
+}
+
+async function fetchFmUrl(postId, timeoutMs) {
+  const now = Math.floor(Date.now() / 1000)
+  const cached = streamCache.get(postId)
+  if (cached && cached.url && (typeof cached.exp !== 'number' || cached.exp > now)) return cached.url
+  const res = await awaitOperation(ctx.net.request({
+    url: `${STREAM_API}?post_id=${encodeURIComponent(postId)}&in_web=true`,
+    responseType: 'json',
+    headers: STREAM_HEADERS,
+    timeoutMs: timeoutMs,
+  }))
+  const payload = res.data
+  let url = ''
+  let exp
+  if (payload && payload.status === 1 && payload.data && Array.isArray(payload.data.streams)) {
+    const list = payload.data.streams
+    // 优先 m3u8 清单（宿主按 HLS 直播处理），否则取第一个有地址的流
+    const m3u8 = list.find((s) => s && s.type === 'm3u8' && s.url)
+    url = (m3u8 ? m3u8.url : (list.find((s) => s && s.url) || {}).url) || ''
+    if (typeof payload.data.exp === 'number') exp = payload.data.exp
+  }
+  if (url) streamCache.set(postId, { url: url, exp: exp })
+  return url
+}
+
+// ---------------- 界面状态发布 ----------------
+// 页面 QML 只读绑定 plugin.ui.state.fmCatalog / fmSaved
+function publishState() {
+  if (!ctx || !ctx.active) return
+  const groups = regionGroups.map((group) => ({
+    name: group.name,
+    regions: group.regions.map((region) => ({
+      name: region.name,
+      stations: region.stations.map((s) => ({ id: s.id, title: s.title, cover: s.coverUrl })),
+    })),
+  }))
+  const saved = savedStations.map((s) => {
+    const meta = stationById.get(s.id)
+    return { id: s.id, title: meta ? meta.title : `电台 ${s.id}`, cover: meta ? meta.coverUrl : '' }
+  })
+  ctx.ui.setState({
+    fmCatalog: {
+      ready: !!fmData,
+      update: fmData ? String(fmData.update || '') : '',
+      error: catalogError,
+      groups: groups,
+    },
+    fmSaved: saved,
+  })
+}
+
+// ---------------- 清理与工具 ----------------
+function cleanup() {
+  while (leases.length) {
+    const lease = leases.pop()
+    try {
+      lease.dispose()
+    } catch {
+      // 租约可能已被宿主在 retire 序列中撤销
+    }
+  }
+  streamCache.clear()
+  fmData = null
+  regionGroups = []
+  stationById = new Map()
+  savedStations = []
+  catalogError = ''
+  ctx = null
+}
+
+function notify(kind, text) {
+  try {
+    const api = ctx && ctx.toast ? ctx.toast[kind] : null
+    if (api) api(text)
+  } catch (err) {
+    console.warn('[TingFM] 提示发送失败:', message(err))
+  }
+}
+
+// 简易 semver 比较（x.y.z 三段数字）
+function compareVersion(a, b) {
+  const pa = String(a || '').split('.').map(Number)
+  const pb = String(b || '').split('.').map(Number)
+  for (let i = 0; i < 3; i++) {
+    if ((pa[i] || 0) > (pb[i] || 0)) return 1
+    if ((pa[i] || 0) < (pb[i] || 0)) return -1
+  }
+  return 0
+}
+
+function todayStr() {
+  return new Date().toISOString().slice(0, 10)
+}
+
+async function readIo(key, fallback) {
+  try {
+    const value = await awaitOperation(ctx.io.readValue(key))
+    return value === undefined ? fallback : value
+  } catch (err) {
+    return fallback
+  }
+}
+
+async function writeIo(key, value) {
+  await awaitOperation(ctx.io.writeValue(key, value))
+}
+
+function message(err) {
+  return err && err.message ? err.message : String(err)
+}
