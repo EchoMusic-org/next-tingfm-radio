@@ -67,7 +67,7 @@ function zipStore(files) {
   let offset = 0
   for (const file of files) {
     const nameBytes = Buffer.from(file.name, 'utf8')
-    const data = readFileSync(file.path)
+    const data = file.data ?? readFileSync(file.path)
     const checksum = crc32(data)
     const local = Buffer.alloc(30 + nameBytes.length)
     local.writeUInt32LE(0x04034b50, 0) // 本地文件头签名
@@ -115,7 +115,17 @@ const manifest = JSON.parse(readFileSync(join(root, 'manifest.json'), 'utf8'))
 if (manifest.format !== 'echomod' || manifest.id !== 'tingfm-radio')
   throw new Error('manifest.json 校验失败：format/id 不符合预期')
 
+// 构建时剥离 distribution：发布态 manifest 携带 {artifact, sha256} 供插件商店
+// 展示与安装校验，但宿主会直接拒绝包含该字段的包内 manifest
+const published = { ...manifest }
+delete published.distribution
+if ('distribution' in published) throw new Error('distribution 剥离失败')
+const manifestData = Buffer.from(JSON.stringify(published, null, 2) + '\n', 'utf8')
+
 const files = collectFiles()
+// manifest 以剥离后的内容入包，不读仓库原文件
+const manifestIndex = files.findIndex((f) => f.name === 'manifest.json')
+files[manifestIndex] = { name: 'manifest.json', data: manifestData }
 if (!files.some((f) => f.name === 'manifest.json') || !files.some((f) => f.name === 'entry.mjs'))
   throw new Error('缺少 manifest.json 或 entry.mjs，无法打包')
 

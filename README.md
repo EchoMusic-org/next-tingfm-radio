@@ -48,6 +48,12 @@ node scripts/package.mjs
 
 输出 `dist/tingfm-radio-<版本>.echomod`。
 
+## 从插件商店安装
+
+本仓库同时是插件源：仓库根的 `echo-plugins.json` 列出本插件（`repo` 省略即当前源仓库）。在宿主「插件管理 → 添加插件源」填入 `https://github.com/EchoMusic-org/next-tingfm-radio` 即可在线安装。
+
+发布态 `manifest.json` 由 CI 维护：推 tag 后自动打包 `.echomod`、上传到 GitHub Release，并把 `distribution: {artifact, sha256}` 写回 `manifest.json`（提交标题固定为 `Releases: v<版本>`）；打包时该字段会被剥离，不会进入包内。
+
 ## 数据与接口
 
 - 电台目录：`https://oss.xt-url.com/EchoMusic/tingfm-radio/data.json`（`{version, update, fmdata}`，目录仅含 `{id, img}`，不含流地址）。
