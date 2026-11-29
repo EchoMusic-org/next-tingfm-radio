@@ -5,10 +5,12 @@
 //         通过 ctx.io 私有存储缓存原文；每个 UTC 自然日首次激活时检查
 //         一次远端版本，仅当远端三段数字版本更高时回写缓存（沿用旧版
 //         插件的兜底 + 每日检查机制）。
-// 播放层：点台时按电台 id 向 tingfm.net 实时取流地址（优先 m3u8）并
-//         预热会话级缓存，再以单曲队列入队开播；音源 resolver 兜底按
-//         id 取流。直播地址交给宿主引擎直接播放（0.1.10 起支持 HLS
-//         音频直播流），旧宿主的浏览器双路播放与静音占位方案废弃。
+// 播放层：点台时按电台 id 向 tingfm.net 实时取流地址列表（m3u8 清单优先、
+//         其余直链按接口顺序跟随）并预热会话级缓存，入队开播；resolver 把
+//         候选列表以 urls 数组整体交给宿主，首个流解码/加载失败时宿主自动
+//         切换下一个，全部失败才由宿主提示（loadNextUrl 轮询）。插件不主动
+//         探测。直播地址交给宿主引擎直接播放（0.1.10 起支持 HLS 音频直播
+//         流），旧宿主的浏览器双路播放与静音占位方案废弃。
 // 界面层：页面 QML 只读绑定 ctx.ui.state（fmCatalog / fmSaved）；
 //         播放、收藏等动作通过内部命令回到本文件执行。
 //
@@ -38,7 +40,8 @@ let regionGroups = []
 let stationById = new Map()
 let savedStations = []
 let catalogError = ''
-// 会话级流地址缓存：postId -> { url, exp }；exp 为 Unix 秒，空结果不缓存
+// 会话级流地址缓存：postId -> { streams, exp }；streams 为按优先级排序的
+// 候选地址列表，exp 为 Unix 秒，空结果不缓存
 const streamCache = new Map()
 // 注册租约：停用/卸载时宿主统一撤销，这里兜底显式释放
 const leases = []
@@ -63,10 +66,13 @@ function registerServices() {
         const sourceId = context && context.track ? String(context.track.sourceId || '') : ''
         return sourceId.indexOf(SOURCE_PREFIX) === 0
       },
-      // resolver 回调限时 2500ms：优先命中点台时的预取缓存，未命中用短超时兜底
+      // resolver 回调限时 2500ms：候选列表整体以 urls 交给宿主——首个流解码
+      // 或加载失败时宿主自动切换下一个（loadNextUrl），全部失败才向用户提示；
+      // 插件不做任何主动探测
       resolve: (context) => {
         const postId = String(context.track.sourceId).substring(SOURCE_PREFIX.length)
-        return fetchFmUrl(postId, 2000).then((url) => (url ? { url: url } : null))
+        return fetchFmStreams(postId, 2000).then((streams) =>
+          streams.length ? { urls: streams } : null)
       },
     }))
   } catch (err) {
@@ -348,12 +354,15 @@ function playStation(postId) {
     notify('warning', '未找到该电台')
     return Promise.resolve({ ok: false })
   }
-  return fetchFmUrl(id, 8000)
-    .then((url) => {
-      if (!url) {
+  // 取候选流列表后入队开播；resolver 把全部候选以 urls 交给宿主，首个流
+  // 失败时宿主自动切换下一个，全部失败才由宿主提示
+  return fetchFmStreams(id, 5000)
+    .then((streams) => {
+      if (!streams.length) {
         notify('warning', '该电台暂无可用直播源')
         return { ok: false }
       }
+      console.warn('[TingFM] 点台开播: 候选', streams.length, '个, 首选', hostOf(streams[0]))
       // 单台队列：点台即整队替换并立即播放；宿主经 resolver 取地址后开播
       return awaitOperation(ctx.playlist.replace(QUEUE_KEY, QUEUE_TITLE, [stationTrack(station)], 0))
         .then(() => ({ ok: true }))
@@ -368,11 +377,12 @@ function playStation(postId) {
     })
 }
 
-function fetchFmUrl(postId, timeoutMs) {
+function fetchFmStreams(postId, timeoutMs) {
   const now = Math.floor(Date.now() / 1000)
   const cached = streamCache.get(postId)
-  if (cached && cached.url && (typeof cached.exp !== 'number' || cached.exp > now)) {
-    return Promise.resolve(cached.url)
+  if (cached && Array.isArray(cached.streams) && cached.streams.length &&
+      (typeof cached.exp !== 'number' || cached.exp > now)) {
+    return Promise.resolve(cached.streams)
   }
   return awaitOperation(ctx.net.request({
     url: `${STREAM_API}?post_id=${encodeURIComponent(postId)}&in_web=true`,
@@ -381,17 +391,25 @@ function fetchFmUrl(postId, timeoutMs) {
     timeoutMs: timeoutMs,
   })).then((res) => {
     const payload = res.data
-    let url = ''
+    const streams = []
     let exp
     if (payload && payload.status === 1 && payload.data && Array.isArray(payload.data.streams)) {
-      const list = payload.data.streams
-      // 优先 m3u8 清单（宿主按 HLS 直播处理），否则取第一个有地址的流
-      const m3u8 = list.find((s) => s && s.type === 'm3u8' && s.url)
-      url = (m3u8 ? m3u8.url : (list.find((s) => s && s.url) || {}).url) || ''
+      // m3u8 清单优先（宿主按 HLS 直播处理），其余直链按接口顺序跟随；
+      // 同一地址可能以多种 type 重复出现，按出现顺序去重
+      const seen = new Set()
+      const withUrl = payload.data.streams.filter((s) => s && s.url)
+      const ordered = withUrl.filter((s) => s.type === 'm3u8').concat(
+        withUrl.filter((s) => s.type !== 'm3u8'))
+      for (const s of ordered) {
+        if (!seen.has(s.url)) {
+          seen.add(s.url)
+          streams.push(String(s.url))
+        }
+      }
       if (typeof payload.data.exp === 'number') exp = payload.data.exp
     }
-    if (url) streamCache.set(postId, { url: url, exp: exp })
-    return url
+    if (streams.length) streamCache.set(postId, { streams: streams, exp: exp })
+    return streams
   })
 }
 
@@ -458,6 +476,12 @@ function compareVersion(a, b) {
     if ((pa[i] || 0) < (pb[i] || 0)) return -1
   }
   return 0
+}
+
+// 日志用：取流地址的 host，避免整串 URL 刷日志
+function hostOf(url) {
+  const match = String(url || '').match(/^[a-zA-Z]+:\/\/([^\/]+)\//)
+  return match ? match[1] : String(url || '').substring(0, 48)
 }
 
 function todayStr() {
