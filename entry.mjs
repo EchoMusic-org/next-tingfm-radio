@@ -84,7 +84,9 @@ function registerServices() {
 
 function registerUi() {
   leases.push(ctx.ui.registerPage('network-fm', 'pages/NetworkFmPage.qml'))
-  leases.push(ctx.ui.registerSidebarItem('network-fm', {
+  // 入口挂在首页快捷卡片区：注册即显示，用户可在布局设置中拖拽排序或移除；
+  // 点击卡片经 pageId 路由打开电台页
+  leases.push(ctx.ui.registerShortcutCard('network-fm', {
     title: '网络FM',
     icon: 'radio',
     pageId: 'network-fm',

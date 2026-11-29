@@ -4,7 +4,7 @@
   "kind": "qml-js",
   "id": "tingfm-radio",
   "name": "听FM网络电台",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "接入听FM海量网络电台直播源，支持分区浏览、搜索收藏，宿主直接播放 HLS 与直链直播流",
   "author": "xiaotian2333",
   "tags": [
@@ -28,7 +28,7 @@
       "playback.audioSource",
       "playback.queues",
       "ui.pages",
-      "ui.sidebar",
+      "ui.shortcuts",
       "ui.toast",
       "net.request",
       "storage"
